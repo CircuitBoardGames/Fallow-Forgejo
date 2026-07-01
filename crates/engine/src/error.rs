@@ -7,7 +7,7 @@ use fallow_types::output_format::OutputFormat;
 #[expect(
     clippy::print_stdout,
     clippy::print_stderr,
-    reason = "structured error emission for CLI surfaces, preserved verbatim from the CLI error module"
+    reason = "legacy health helpers still emit CLI-shaped errors internally"
 )]
 pub fn emit_error(message: &str, exit_code: u8, output: OutputFormat) -> ExitCode {
     if matches!(output, OutputFormat::Json) {
