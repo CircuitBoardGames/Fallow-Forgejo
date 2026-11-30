@@ -1680,7 +1680,7 @@ jobs:
       # fails the step when it cannot read the base commit. The "File length"
       # step of the "Fallow Self Analysis" job checks .mjs and .ts files.
       - name: Static checks
-        uses: fallow-rs/cargo-fallow@fdcf25ad021dd919c52c5c7ee5d285431e2865b3 # v0.3.0
+        uses: fallow-rs/cargo-fallow@623615bccb7881746c48107414d6a58dec7804a3 # v0.5.0
         with:
           install: release
           baseline: cargo-fallow-baseline.json
