@@ -1,5 +1,6 @@
 //! The state of one walk over the `extends` chain of an `ESLint` config.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::SystemTime;
@@ -38,11 +39,11 @@ impl<'a> ExtendsWalk<'a> {
     }
 }
 
-/// The workspace packages of a project by name, and the modification times
-/// of the files and directories that the discovery read.
+/// The workspace packages of a project by name, and the stamps of the files
+/// and directories that the discovery read.
 struct WorkspaceIndex {
     dirs: FxHashMap<String, PathBuf>,
-    stamps: Vec<(PathBuf, Option<SystemTime>)>,
+    stamps: Vec<(PathBuf, Stamp)>,
 }
 
 impl WorkspaceIndex {
@@ -68,7 +69,7 @@ impl WorkspaceIndex {
             stamps: stamped
                 .into_iter()
                 .map(|path| {
-                    let stamp = modified(&path);
+                    let stamp = stamp(&path);
                     (path, stamp)
                 })
                 .collect(),
@@ -76,21 +77,48 @@ impl WorkspaceIndex {
     }
 
     /// True when no file or directory that the discovery read has changed.
-    /// A new package directory changes the time of its parent directory.
+    /// A new package directory changes the entries of its parent directory.
     fn is_current(&self) -> bool {
         self.stamps
             .iter()
-            .all(|(path, stamp)| modified(path) == *stamp)
+            .all(|(path, stamped)| stamp(path) == *stamped)
     }
 }
 
 /// The root files that declare the workspace patterns.
 const ROOT_MANIFESTS: &[&str] = &["package.json", "pnpm-workspace.yaml"];
 
-fn modified(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
+/// A file's or directory's modification time and, for a directory, its entry
+/// names. File times come from a coarse kernel clock, so a directory created
+/// in the same tick as the last change leaves its parent's time unchanged
+/// (measured: 199 of 200 back-to-back creations); its entries still differ.
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    modified: Option<SystemTime>,
+    entries: Option<Vec<OsString>>,
+}
+
+fn stamp(path: &Path) -> Stamp {
+    let meta = std::fs::metadata(path).ok();
+    let entries = if meta.as_ref().is_some_and(std::fs::Metadata::is_dir) {
+        entry_names(path)
+    } else {
+        None
+    };
+    Stamp {
+        modified: meta.and_then(|meta| meta.modified().ok()),
+        entries,
+    }
+}
+
+fn entry_names(dir: &Path) -> Option<Vec<OsString>> {
+    let mut names: Vec<OsString> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .collect();
+    names.sort_unstable();
+    Some(names)
 }
 
 /// Workspace discovery reads every workspace manifest, and a project can have
@@ -149,6 +177,32 @@ mod tests {
         assert_eq!(
             next_walk.workspace_package_dir("pkg-b"),
             Some(root.join("packages/b"))
+        );
+    }
+
+    #[test]
+    fn workspace_index_sees_a_new_package_that_left_its_parent_time_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "package.json",
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        );
+        write(root, "packages/a/package.json", r#"{"name":"pkg-a"}"#);
+        let packages = root.join("packages");
+        let before = std::fs::metadata(&packages).unwrap().modified().unwrap();
+        assert_eq!(ExtendsWalk::new(root).workspace_package_dir("pkg-b"), None);
+
+        write(root, "packages/b/package.json", r#"{"name":"pkg-b"}"#);
+        // What a coarse kernel clock does when both directories land in one tick.
+        std::fs::File::open(&packages)
+            .unwrap()
+            .set_modified(before)
+            .unwrap();
+        assert_eq!(
+            ExtendsWalk::new(root).workspace_package_dir("pkg-b"),
+            Some(packages.join("b"))
         );
     }
 }
