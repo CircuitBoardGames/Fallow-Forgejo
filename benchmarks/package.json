@@ -19,7 +19,7 @@
     "bench:circular:real-world": "node bench-circular.mjs --real-world"
   },
   "dependencies": {
-    "dpdm": "^4.3.0",
+    "dpdm": "^5.0.0",
     "jscpd": "^5.4.2",
     "knip": "^6.43.0",
     "madge": "^8.0.0"
