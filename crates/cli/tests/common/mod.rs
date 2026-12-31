@@ -336,7 +336,15 @@ fn execute(cmd: Command) -> CommandOutput {
 /// Run an arbitrary fallow command against a fixture, returning structured output.
 ///
 /// Injects `--root <fixture_path>` before the caller's args.
+///
+/// `fix` runs on a copy of the fixture. It reads the source files of the
+/// enclosing Git repository for imports, and in this checkout those are
+/// thousands of files, which can take a debug build past
+/// [`DEFAULT_COMMAND_TIMEOUT`].
 pub fn run_fallow(subcommand: &str, fixture: &str, args: &[&str]) -> CommandOutput {
+    if subcommand == "fix" {
+        return run_fallow_in_root(subcommand, copy_fixture(fixture).path(), args);
+    }
     let root = fixture_path(fixture);
     run_fallow_in_root(subcommand, &root, args)
 }

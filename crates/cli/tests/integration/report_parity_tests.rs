@@ -560,11 +560,9 @@ const PARITY_CASES: &[(&str, &str)] = &[
 
 #[test]
 fn saved_fix_preview_matches_the_direct_summary() {
-    assert_saved_report_parity_with_args(
-        &workspace_fixture("tests/fixtures/basic-project"),
-        Some("fix"),
-        &["--dry-run"],
-    );
+    // A copy, because `fix` reads the source files of the enclosing repository.
+    let project = crate::common::copy_fixture("basic-project");
+    assert_saved_report_parity_with_args(project.path(), Some("fix"), &["--dry-run"]);
 }
 
 #[test]
